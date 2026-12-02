@@ -2,14 +2,10 @@ import type { Route } from "./+types/list";
 import { useLoaderData, useNavigate, redirect } from "react-router";
 import { useState, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import axios from "axios";
 import { supabase } from "../lib/supabase";
 import { uploadBookImage } from "../lib/uploadImage";
 import { useAuthStore } from "../store/useAuthStore";
-import type { Book, CreateBookRequest, UpdateBookRequest } from "../types/book";
-
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://localhost:8080/api/v1";
+import type { Book } from "../types/book";
 
 export function meta({ }: Route.MetaArgs) {
   return [
@@ -28,6 +24,33 @@ export async function clientLoader() {
   }
 
   return { initialUser: session.user };
+}
+
+// Supabase DB 행(snake_case) -> 프론트엔드 Book 타입(camelCase) 변환
+interface BookRow {
+  id: string;
+  user_id: string;
+  title: string;
+  author: string;
+  rating: number;
+  quote: string;
+  review: string | null;
+  image_url: string | null;
+  created_at: string;
+}
+
+function mapRowToBook(row: BookRow): Book {
+  return {
+    id: String(row.id),
+    userId: row.user_id,
+    title: row.title,
+    author: row.author,
+    rating: Number(row.rating),
+    quote: row.quote,
+    review: row.review,
+    imageUrl: row.image_url,
+    createdAt: row.created_at,
+  };
 }
 
 // 표지 이미지가 없는 책에 사용할 포근한 아이보리·베이지 톤 가상 북커버
@@ -118,12 +141,18 @@ export default function BookList() {
   const shelfScrollRef = useRef<HTMLDivElement | null>(null);
   const towerScrollRef = useRef<HTMLDivElement | null>(null);
 
-  // 1. TanStack Query: 독서 기록 목록 조회
+  // 1. TanStack Query + Supabase: 독서 기록 목록 조회
   const { data: books = [], isLoading } = useQuery({
     queryKey: ["books", currentUser.id],
     queryFn: async () => {
-      const response = await axios.get<Book[]>(`${API_BASE_URL}/books`);
-      return response.data.filter((book) => book.userId === currentUser.id);
+      const { data, error } = await supabase
+        .from("books")
+        .select("*")
+        .eq("user_id", currentUser.id)
+        .order("created_at", { ascending: true });
+
+      if (error) throw error;
+      return ((data as BookRow[]) ?? []).map(mapRowToBook);
     },
   });
 
@@ -134,25 +163,29 @@ export default function BookList() {
     }
   }, [books.length]);
 
-  // 2. TanStack Query: 독서 기록 등록
+  // 2. TanStack Query + Supabase: 독서 기록 등록
   const createMutation = useMutation({
     mutationFn: async () => {
       const uploadedImageUrl = imageFile
         ? await uploadBookImage(imageFile, currentUser.id)
         : imageUrlInput.trim() || null;
 
-      const payload: CreateBookRequest = {
-        userId: currentUser.id,
-        title: title.trim(),
-        author: author.trim(),
-        rating: Number(rating),
-        quote: quote.trim(),
-        review: review.trim() || null,
-        imageUrl: uploadedImageUrl,
-      };
+      const { data, error } = await supabase
+        .from("books")
+        .insert({
+          user_id: currentUser.id,
+          title: title.trim(),
+          author: author.trim(),
+          rating: Number(rating),
+          quote: quote.trim(),
+          review: review.trim() || null,
+          image_url: uploadedImageUrl,
+        })
+        .select()
+        .single();
 
-      const response = await axios.post<Book>(`${API_BASE_URL}/books`, payload);
-      return response.data;
+      if (error) throw error;
+      return mapRowToBook(data as BookRow);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["books"] });
@@ -172,7 +205,7 @@ export default function BookList() {
     },
   });
 
-  // 3. TanStack Query: 독서 기록 수정
+  // 3. TanStack Query + Supabase: 독서 기록 수정
   const updateMutation = useMutation({
     mutationFn: async () => {
       if (!editingBook) return;
@@ -181,20 +214,23 @@ export default function BookList() {
         ? await uploadBookImage(editImageFile, currentUser.id)
         : editImageUrlInput.trim() || null;
 
-      const payload: UpdateBookRequest = {
-        title: editTitle.trim(),
-        author: editAuthor.trim(),
-        rating: Number(editRating),
-        quote: editQuote.trim(),
-        review: editReview.trim() || null,
-        imageUrl: finalImageUrl,
-      };
+      const { data, error } = await supabase
+        .from("books")
+        .update({
+          title: editTitle.trim(),
+          author: editAuthor.trim(),
+          rating: Number(editRating),
+          quote: editQuote.trim(),
+          review: editReview.trim() || null,
+          image_url: finalImageUrl,
+        })
+        .eq("id", editingBook.id)
+        .eq("user_id", currentUser.id)
+        .select()
+        .single();
 
-      const response = await axios.put<Book>(
-        `${API_BASE_URL}/books/${editingBook.id}`,
-        payload
-      );
-      return response.data;
+      if (error) throw error;
+      return mapRowToBook(data as BookRow);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["books"] });
@@ -206,17 +242,23 @@ export default function BookList() {
     },
   });
 
-  // 4. TanStack Query: 독서 기록 삭제
+  // 4. TanStack Query + Supabase: 독서 기록 삭제
   const deleteMutation = useMutation({
     mutationFn: async (id: string) => {
-      await axios.delete(`${API_BASE_URL}/books/${id}`);
+      const { error } = await supabase
+        .from("books")
+        .delete()
+        .eq("id", id)
+        .eq("user_id", currentUser.id);
+
+      if (error) throw error;
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["books"] });
     },
-    onError: (err) => {
+    onError: (err: any) => {
       console.error("삭제 실패:", err);
-      alert("삭제 중 오류가 발생했습니다.");
+      alert(err.message || "삭제 중 오류가 발생했습니다.");
     },
   });
 
@@ -476,7 +518,7 @@ export default function BookList() {
 
         {/* 하단 12컬럼 분할: 좌측(나만의 북 타워 5칸) + 우측(가로 전시 책장 7칸) */}
         <div className="grid gap-6 lg:grid-cols-12">
-          {/* [좌측] 나만의 북 타워 (우측과 통일된 밝은 아이보리 카드) */}
+          {/* [좌측] 나만의 북 타워 */}
           <section className="flex min-h-[520px] flex-col rounded-3xl border border-[#E6DDD0] bg-[#FDFBF7] p-6 shadow-xs lg:col-span-5">
             <div className="mb-4 flex items-center justify-between gap-3 border-b border-[#EFE8DC] pb-3">
               <div className="min-w-0">
